@@ -1,4 +1,5 @@
-import { el, form, input, labeled, listing } from '../elements.js';
+import { el } from '../elements.js';
+import { form, input, labeled, listing } from '../fields.js';
 
 const labels = { degree: '培养审阅', capacity: '资源审阅' };
 

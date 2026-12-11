@@ -44,3 +44,13 @@ output { display: block; font-size: .88rem; min-height: 1.4em; }
   .directory, .workspace { padding: 12px; }
   [data-plans] { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
 }
+.drafts { grid-column: 1 / -1; max-width: 1140px; width: calc(100% - 32px); margin: 0 auto 24px; display: grid; gap: 10px; padding: 12px 16px 18px; background: #fff8e6; border: 3px solid #ccad65; border-radius: 10px; }
+.drafts h2 { margin: 0; font-size: 1rem; }
+.drafts > header p { margin: 2px 0 0; }
+.drafts .draft-card { border: 1px solid #e0cfa2; border-radius: 8px; padding: 10px; background: #fffdfa; }
+.drafts .draft-card select { min-height: 36px; }
+.drafts .draft-card label { margin-top: 8px; }
+.draft-strip { margin-top: 10px; padding: 8px 10px; border: 1px solid #e0cfa2; border-radius: 6px; background: #fff8e6; }
+.synced { color: #5b4614; background: #fdf3d3; border-radius: 5px; padding: 5px 7px; font-size: .88rem; }
+.conflicts { display: grid; gap: 4px; margin-top: 8px; }
+.draft-list { max-height: 130px; overflow: auto; }

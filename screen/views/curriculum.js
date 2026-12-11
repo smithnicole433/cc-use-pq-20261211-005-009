@@ -1,4 +1,5 @@
-import { button, chooser, el, form, input, labeled, listing } from '../elements.js';
+import { button, el } from '../elements.js';
+import { chooser, form, input, labeled, listing } from '../fields.js';
 
 function editor(catalog, current, submit, create = false) {
   const id = input('id', 'text');
@@ -72,8 +73,16 @@ export async function render(context) {
         + (course.requires.length ? ' · 先修 ' + course.requires.map(id => names.get(id)).join('、') : ''))));
   }
   const edit = el('details');
-  edit.append(el('summary', '修改候选方案'), editor(data.catalog, data.plan, (_, value) =>
-    context.submit('revise', value, data.version)));
+  const editorNode = editor(data.catalog, data.plan, (_, value) => context.submit('revise', value,
+    data.version, {
+      draft: {
+        base: { version: data.version, title: data.plan.title, entrants: data.plan.entrants,
+          offerings: data.plan.offerings },
+        local: value
+      },
+      catalog: data.catalog
+    }));
+  edit.append(el('summary', '修改候选方案'), editorNode);
   pane.append(edit);
   return pane;
 }

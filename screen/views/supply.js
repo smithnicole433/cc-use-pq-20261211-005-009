@@ -1,4 +1,5 @@
-import { button, chooser, el, labeled, listing } from '../elements.js';
+import { button, el } from '../elements.js';
+import { chooser, labeled, listing } from '../fields.js';
 
 export async function render(context) {
   const pane = el('section', undefined, 'pane');

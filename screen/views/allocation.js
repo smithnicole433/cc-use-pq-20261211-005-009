@@ -1,4 +1,5 @@
-import { chooser, el, labeled, listing } from '../elements.js';
+import { el } from '../elements.js';
+import { chooser, labeled, listing } from '../fields.js';
 
 function capacityLine(row) {
   return row.title + ' · 已占 ' + row.hours + 'h · 保留 ' + row.protectedHours

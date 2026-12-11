@@ -63,7 +63,8 @@ function planView(store, id, view, entry, query) {
 async function api(store, req, res, url) {
   if (url.pathname === '/api/actions' && req.method === 'POST') {
     const outcome = store.execute(await receive(req));
-    return sendJSON(res, outcome.replayed ? 200 : 201, outcome);
+    const status = outcome.replayed || outcome.merged ? 200 : 201;
+    return sendJSON(res, status, outcome);
   }
   if (req.method !== 'GET') throw new PlanError('METHOD', '请求方法不可用', 405);
   if (url.pathname === '/api/portfolio') {

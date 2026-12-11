@@ -99,6 +99,48 @@ test('HTTP exposes replay but rolls back rejected commands and preserves the old
   assert.equal(store.plan('V-01').entrants, 16);
 });
 
+test('three-way merge is idempotent, conflicts are explicit, and stale signoffs are reported', async context => {
+  const { request, input, sign, store } = await service(context);
+  const pending = input('M-01', 'create', manufacturing(20));
+  await json(request, '/api/actions', 201, post(pending));
+  await json(request, '/api/actions', 201, post(input('M-01', 'revise', manufacturing(24))));
+  const merge = (data, request) => ({ id: 'M-01', action: 'merge', version: 0, data, request });
+  const base = { version: 1, ...manufacturing(20) };
+  const local = { ...manufacturing(20), entrants: 26 };
+  const first = await json(request, '/api/actions', 409, post(merge({ base, local, resolutions: {} }, 'M-CONFLICT-1')));
+  assert.equal(first.code, 'MERGE_CONFLICT');
+  assert.deepEqual(first.details.conflicts, [{ kind: 'entrants', base: 20, local: 26, remote: 24, id: 'entrants', resolved: false }]);
+  const command = merge({ base, local, resolutions: { entrants: 'local' } }, 'M-RESOLVE-1');
+  const saved = await json(request, '/api/actions', 200, post(command));
+  assert.equal(saved.plan.version, 3);
+  assert.equal(saved.merged.conflicts.length, 1);
+  assert.deepEqual(saved.merged.signatures, []);
+  assert.deepEqual(await json(request, '/api/actions', 200, post(command)), { ...saved, replayed: true });
+  const sign2 = store.review('M-01');
+  const signed = await json(request, '/api/actions', 201,
+    post({ id: 'M-01', action: 'sign', version: sign2.version, request: 'M-SIGN-1',
+      data: { key: 'degree', note: '核过', fingerprint: sign2.fingerprint } }));
+  assert.equal(signed.plan.version, 3);
+  const shifted = { ...manufacturing(20), entrants: 26 };
+  shifted.offerings = shifted.offerings.map(row => row.course === 'LAB-B' ? { ...row, term: 5 } : row);
+  const second = await json(request, '/api/actions', 200, post(merge({
+    base: { version: 3, ...manufacturing(20), entrants: 26 }, local: shifted,
+    resolutions: {}
+  }, 'M-SIGNOFF-1')));
+  assert.deepEqual(second.merged.signatures, ['degree']);
+  assert.equal(second.plan.version, 4);
+  const live = await json(request, '/api/plans/M-01/review');
+  assert.ok(live.signatures.every(item => !item.valid));
+  const noop = await json(request, '/api/actions', 200, post(merge({
+    base: { version: 3, ...manufacturing(20), entrants: 26 },
+    local: { ...manufacturing(20), entrants: 26 }, resolutions: {}
+  }, 'M-NOOP-1')));
+  assert.equal(noop.merged.unchanged, true);
+  assert.equal(noop.plan.version, 4);
+  const activities = await json(request, '/api/plans/M-01/activity');
+  assert.equal(activities.events.filter(event => event.action === 'merge').length, 2);
+});
+
 test('supply aggregation and course attribution are separately addressable', async context => {
   const { request, store } = await service(context);
   seed(store);

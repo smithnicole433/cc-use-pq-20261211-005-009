@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { buildCatalog } from '../curriculum/catalog.js';
-import { fields, identifier, label, lookup, number, select, conflict } from '../curriculum/input.js';
+import { assertFact, fields, identifier, label, lookup, number, select, conflict, PlanError } from '../curriculum/input.js';
 import { degreeAudit, normalizeProgram } from '../curriculum/program.js';
 import { auditCandidate, relevantSignatures } from './audit.js';
 import { compareEditions } from './compare.js';
@@ -25,7 +25,8 @@ const schema = `
   CREATE INDEX IF NOT EXISTS plan_actions ON actions(id, stamp);
 `;
 
-const actionNames = ['create', 'revise', 'sign', 'publish'];
+const actionNames = ['create', 'revise', 'sign', 'publish', 'merge'];
+const mergeKeys = ['base', 'local', 'resolutions'];
 
 function sortKeys(value) {
   if (Array.isArray(value)) return value.map(sortKeys);
@@ -42,6 +43,76 @@ function commandDigest(input) {
 
 function brief({ id, version, edition, title, entrants, offerings, signatures }) {
   return { id, version, edition, title, entrants, courseCount: offerings.length, signed: Object.keys(signatures).length };
+}
+
+function programOf(plan) {
+  return { title: plan.title, entrants: plan.entrants, offerings: plan.offerings };
+}
+
+function conflictKey(item) {
+  return item.kind === 'offering' ? 'course:' + item.course : item.kind;
+}
+
+function mergePrograms(base, local, remote, resolutions, catalog) {
+  const conflicts = [];
+
+  function pick(kind, baseValue, localValue, remoteValue, extra = {}) {
+    if (localValue === baseValue) return { value: remoteValue };
+    if (remoteValue === baseValue) return { value: localValue };
+    if (localValue === remoteValue) return { value: localValue };
+    const item = {
+      kind, ...extra,
+      base: baseValue ?? null, local: localValue ?? null, remote: remoteValue ?? null
+    };
+    conflicts.push(item);
+    return { conflict: item };
+  }
+
+  const title = pick('title', base.title, local.title, remote.title);
+  const entrants = pick('entrants', base.entrants, local.entrants, remote.entrants);
+  const baseTerms = new Map(base.offerings.map(row => [row.course, row.term]));
+  const localTerms = new Map(local.offerings.map(row => [row.course, row.term]));
+  const remoteTerms = new Map(remote.offerings.map(row => [row.course, row.term]));
+  const courses = [...new Set([...baseTerms.keys(), ...localTerms.keys(), ...remoteTerms.keys()])].sort();
+  const terms = new Map();
+  for (const course of courses) {
+    terms.set(course, pick('offering', baseTerms.get(course), localTerms.get(course),
+      remoteTerms.get(course), { course }));
+  }
+
+  const chosen = new Map();
+  const unresolved = [];
+  for (const item of conflicts) {
+    const key = conflictKey(item);
+    if (!Object.hasOwn(resolutions, key)) {
+      unresolved.push({ ...item, id: key, resolved: false });
+      continue;
+    }
+    const choice = resolutions[key];
+    const value = choice === 'base' || choice === 'local' || choice === 'remote'
+      ? item[choice] : choice;
+    chosen.set(key, value);
+  }
+  if (unresolved.length) return { conflicts, unresolved, program: undefined };
+
+  const finalTitle = title.conflict ? chosen.get('title') : title.value;
+  const finalEntrants = entrants.conflict ? chosen.get('entrants') : entrants.value;
+  const offerings = [];
+  for (const [course, result] of terms) {
+    const term = result.conflict ? chosen.get(conflictKey(result.conflict)) : result.value;
+    if (term !== undefined && term !== null) offerings.push({ course, term });
+  }
+  const program = normalizeProgram({ title: finalTitle, entrants: finalEntrants, offerings }, catalog);
+  return { conflicts, unresolved, program };
+}
+
+function auditBrief(store, program, id) {
+  const plan = { ...program, id, version: 0, edition: 0, signatures: {} };
+  const audit = auditCandidate(plan, store.portfolio(), store.catalog);
+  return {
+    degree: audit.degree.passed, capacity: audit.capacity.passed,
+    degreeIssues: audit.degree.evidence.length, capacityIssues: audit.capacity.overbooked.length
+  };
 }
 
 export class Store {
@@ -184,18 +255,24 @@ export class Store {
         conflict(!plan && input.version === 0, 'DUPLICATE_PLAN', '同名方案已经存在或初始版次有误');
       } else {
         lookup(plan, '培养方案');
-        conflict(plan.version === input.version, 'STALE_PLAN', '候选版本已变更，请读取最新版',
-          { version: plan.version });
+        conflict(input.action === 'merge' || plan.version === input.version, 'STALE_PLAN',
+          '候选版本已变更，请读取最新版', { version: plan.version });
       }
 
       const stamp = this.clock().toISOString();
-      const { current, published } = this.apply(plan, input, stamp);
+      const outcome = this.apply(plan, input, stamp, id);
+      if (outcome.merge?.unchanged) {
+        this.db.exec('COMMIT');
+        return { plan: brief(plan), published: null, stamp, merged: outcome.merge, replayed: false };
+      }
+      const { current, published, merge } = outcome;
       this.save(current);
       if (published) {
         this.db.prepare('INSERT INTO editions(id,edition,snapshot) VALUES(?,?,?)')
           .run(id, published.plan.edition, JSON.stringify(published));
       }
-      const result = { plan: brief(current), published: published?.plan.edition ?? null, stamp };
+      const result = { plan: brief(current), published: published?.plan.edition ?? null, stamp,
+        ...(merge ? { merged: merge } : {}) };
       this.db.prepare('INSERT INTO actions(request,digest,id,stamp,action,result) VALUES(?,?,?,?,?,?)')
         .run(request, fingerprint, id, stamp, input.action, JSON.stringify(result));
       this.db.exec('COMMIT');
@@ -206,10 +283,47 @@ export class Store {
     }
   }
 
-  apply(plan, input, stamp) {
+  apply(plan, input, stamp, id) {
     if (input.action === 'create' || input.action === 'revise') {
       return { current: { ...normalizeProgram(input.data, this.catalog), id: input.id,
         version: (plan?.version ?? 0) + 1, edition: plan?.edition ?? 0, signatures: {} } };
+    }
+    if (input.action === 'merge') {
+      fields(input.data, mergeKeys, '归并');
+      fields(input.data.base, ['version', 'title', 'entrants', 'offerings'], '草稿基线');
+      fields(input.data.local, ['title', 'entrants', 'offerings'], '本地草稿');
+      const baseVersion = number(input.data.base.version, '草稿基线版次', 1, Number.MAX_SAFE_INTEGER);
+      assertFact(baseVersion <= plan.version, 'STALE_PLAN', '草稿基线晚于服务端版本，请重新读取',
+        { version: plan.version });
+      const resolutions = input.data.resolutions;
+      assertFact(resolutions && typeof resolutions === 'object' && !Array.isArray(resolutions),
+        'FIELDS', '裁决字段有误', { required: mergeKeys });
+      const { version: _ignored, ...baseProgram } = input.data.base;
+      const merged = mergePrograms(
+        normalizeProgram(baseProgram, this.catalog),
+        normalizeProgram(input.data.local, this.catalog),
+        programOf(plan), resolutions, this.catalog);
+      if (merged.unresolved.length) {
+        throw new PlanError('MERGE_CONFLICT', '存在待裁决冲突', 409, {
+          conflicts: merged.unresolved, baseVersion, remoteVersion: plan.version
+        });
+      }
+      const known = new Set(merged.conflicts.map(conflictKey));
+      for (const key of Object.keys(resolutions)) {
+        assertFact(known.has(key), 'UNKNOWN_CONFLICT', '裁决项不属于本次冲突', { key });
+      }
+      const remote = programOf(plan);
+      const signatures = Object.keys(plan.signatures);
+      if (JSON.stringify(merged.program) === JSON.stringify(remote)) {
+        return { merge: { merged: true, unchanged: true, conflicts: merged.conflicts,
+          baseVersion, remoteVersion: plan.version, program: merged.program, signatures: [] } };
+      }
+      return {
+        current: { ...merged.program, id, version: plan.version + 1, edition: plan.edition,
+          signatures: plan.signatures },
+        merge: { conflicts: merged.conflicts, baseVersion, remoteVersion: plan.version,
+          program: merged.program, signatures, audit: auditBrief(this, merged.program, id) }
+      };
     }
     const audit = auditCandidate(plan, this.portfolio(), this.catalog);
     if (input.action === 'sign') {

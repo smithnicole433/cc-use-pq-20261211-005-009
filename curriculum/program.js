@@ -5,10 +5,19 @@ const policy = Object.freeze({ foundation: 10, maxCreditsPerTerm: 12, practiceCr
 
 export function normalizeProgram(input, catalog) {
   fields(input, ['title', 'entrants', 'offerings'], '方案');
-  assertFact(Array.isArray(input.offerings) && input.offerings.length >= 1 && input.offerings.length <= 40,
+  const title = label(input.title, '方案名称');
+  return {
+    title,
+    entrants: number(input.entrants, '招生人数', 1, 240),
+    offerings: offerings(input.offerings, catalog)
+  };
+}
+
+function offerings(input, catalog) {
+  assertFact(Array.isArray(input) && input.length >= 1 && input.length <= 40,
     'OFFERINGS', '方案须安排 1 至 40 门课程');
   const seen = new Set();
-  const offerings = input.offerings.map(entry => {
+  return input.map(entry => {
     fields(entry, ['course', 'term'], '方案课程');
     const course = identifier(entry.course, '课程编号');
     assertFact(!seen.has(course), 'OFFERING_DUPLICATE', '同一方案内课程只能安排一次', { course });
@@ -16,7 +25,6 @@ export function normalizeProgram(input, catalog) {
     seen.add(course);
     return { course, term: number(entry.term, '学期', 1, 6) };
   }).sort((a, b) => a.term - b.term || a.course.localeCompare(b.course, 'en'));
-  return { title: label(input.title, '方案名称'), entrants: number(input.entrants, '招生人数', 1, 240), offerings };
 }
 
 function requirementIssues(course, term, placement) {

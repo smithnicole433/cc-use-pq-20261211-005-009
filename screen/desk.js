@@ -6,11 +6,11 @@ const next = document.querySelector('[data-next]');
 const first = document.querySelector('[data-first]');
 const selection = document.querySelector('[data-selection]');
 const view = document.querySelector('[data-view]');
-let pageId = 0;
-let requestId = 0;
+let turnId = 0;
 let current;
 let page;
 let pending;
+let drafts;
 
 const panels = {
   curriculum: ['培养安排', () => import('./views/curriculum.js')],
@@ -18,19 +18,51 @@ const panels = {
   review: ['签署发布', () => import('./views/review.js')],
   editions: ['发布历史', () => import('./views/history.js')]
 };
+const prefix = 'plan-draft:';
 
-function markSelection() {
-  for (const item of directory.querySelectorAll('button')) {
-    item.setAttribute('aria-current', String(item.dataset.plan === current?.id));
+function draftKeys() {
+  return Object.keys(localStorage).filter(name => name.startsWith(prefix));
+}
+
+const handlers = () => ({ synced: async id => {
+  await loadDirectory();
+  if (current?.id === id) await selectPlan(id);
+} });
+
+function stash(id, draft, catalog) {
+  const sig = program => JSON.stringify([program.title, program.entrants,
+    program.offerings.map(row => row.course + row.term).sort()]);
+  const record = JSON.parse(localStorage.getItem(prefix + id) ?? 'null') ?? {
+    id, base: draft.base, token: crypto.randomUUID().replaceAll('-', '').slice(0, 12).toUpperCase(), rev: 1 };
+  record.local = draft.local;
+  record.catalog = catalog.map(course => ({ id: course.id, title: course.title }));
+  record.stamp = Date.now();
+  if (sig(record.local) === sig(record.base)) localStorage.removeItem(prefix + id);
+  else localStorage.setItem(prefix + id, JSON.stringify(record));
+}
+
+function draftApi() {
+  return drafts ??= import('./draft.js').catch(error => {
+    drafts = undefined;
+    throw error;
+  });
+}
+
+async function refreshDrafts() {
+  if (!draftKeys().length || !navigator.onLine) return;
+  try {
+    await (await draftApi()).mount(handlers());
+  } catch (error) {
+    directoryStatus.textContent = '草稿已存本机，面板稍后重试';
   }
 }
 
 async function loadDirectory(after = '') {
-  const turn = ++pageId;
+  const turn = ++turnId;
   next.disabled = true;
   try {
     const data = await get('/api/plans?' + new URLSearchParams({ after }));
-    if (turn !== pageId) return;
+    if (turn !== turnId) return;
     page = data;
     directoryStatus.textContent = data.plans.length
       ? '本页 ' + data.plans.length + ' 个方案' : '没有更多候选';
@@ -42,13 +74,27 @@ async function loadDirectory(after = '') {
       item.append(link);
       return item;
     }));
+    for (const name of draftKeys()) {
+      directory.querySelector('[data-plan="' + name.slice(prefix.length) + '"] small')
+        ?.append(' · 本地待同步草稿');
+    }
     markSelection();
     next.hidden = !data.next;
     first.hidden = !after;
+    await refreshDrafts();
   } catch (error) {
-    if (turn === pageId) directoryStatus.textContent = error.message;
+    if (turn === turnId) {
+      directoryStatus.textContent = error.message;
+      await refreshDrafts();
+    }
   } finally {
-    if (turn === pageId) next.disabled = false;
+    if (turn === turnId) next.disabled = false;
+  }
+}
+
+function markSelection() {
+  for (const item of directory.querySelectorAll('button')) {
+    item.setAttribute('aria-current', String(item.dataset.plan === current?.id));
   }
 }
 
@@ -77,93 +123,117 @@ function renderOverview(plan) {
 }
 
 async function selectPlan(id, focus = false) {
-  const turn = ++requestId;
+  const turn = ++turnId;
   current = undefined;
   selection.replaceChildren();
   state('正在读取 ' + id);
   try {
     const plan = await get('/api/plans/' + id);
-    if (turn !== requestId) return;
+    if (turn !== turnId) return;
     current = plan;
     const title = renderOverview(plan);
+    if (draftKeys().includes(prefix + plan.id)) await (await draftApi()).strip(plan, selection, handlers());
     view.replaceChildren();
     markSelection();
     if (focus) title.focus({ preventScroll: true });
   } catch (error) {
-    if (turn === requestId) state(error.message, true);
+    if (turn === turnId) state(error.message, true);
   }
 }
 
 async function submit(turn, record) {
-  const fingerprint = JSON.stringify(record);
-  const code = pending?.fingerprint === fingerprint
+  const signature = JSON.stringify(record);
+  const code = pending?.signature === signature
     ? pending.code : 'WEB-' + crypto.randomUUID().replaceAll('-', '').slice(0, 20).toUpperCase();
-  pending = { code, fingerprint };
-  const result = await get('/api/actions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...record, request: code })
-  });
-  if (pending?.code === code) pending = undefined;
-  if (turn === requestId) {
-    await selectPlan(record.id);
-    if (current?.id === record.id && requestId === turn + 1) state(result.published
-      ? '已发布版本 ' + result.published : '已保存');
+  pending = { code, signature };
+  try {
+    const result = await get('/api/actions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: record.id, action: record.action, version: record.version,
+        data: record.data, request: code })
+    });
+    if (pending?.code === code) pending = undefined;
+    if (turn === turnId) {
+      await selectPlan(record.id);
+      if (current?.id === record.id && turnId === turn + 1) state(result.published
+        ? '已发布版本 ' + result.published : '已保存');
+    }
+    await loadDirectory();
+    return result;
+  } catch (error) {
+    if (record.draft) {
+      stash(record.id, record.draft, record.catalog);
+      await refreshDrafts();
+      throw Object.assign(error, { local: true });
+    }
+    if (pending?.code === code) pending = undefined;
+    throw error;
   }
-  await loadDirectory();
 }
 
 async function openPanel(key, plan, selected, tabs) {
-  const turn = ++requestId;
+  const turn = ++turnId;
   for (const tab of tabs.children) tab.setAttribute('aria-pressed', String(tab === selected));
   state('正在读取' + panels[key][0]);
   try {
     const panel = await panels[key][1]();
-    if (turn !== requestId) return;
+    if (turn !== turnId) return;
     const path = '/api/plans/' + plan.id + '/';
     const result = await panel.render({
-      get: resource => get(path + resource),
-      submit: (action, data, version) => submit(turn, { action, data, version, id: plan.id }),
-      active: () => turn === requestId
+      get: path => get(path.startsWith('/') ? path : '/api/plans/' + plan.id + '/' + path),
+      submit: (action, data, version, extra) => submit(turn, { action, data, version, id: plan.id, ...extra }),
+      active: () => turn === turnId
     });
-    if (turn === requestId) view.replaceChildren(result);
+    if (turn === turnId) view.replaceChildren(result);
   } catch (error) {
-    if (turn === requestId) state(error.message, true);
+    if (turn === turnId) state(error.message, true);
   }
 }
 
-document.querySelector('[data-new]').addEventListener('click', async () => {
-  const turn = ++requestId;
+function fresh(message) {
+  const turn = ++turnId;
   current = undefined;
   markSelection();
   selection.replaceChildren();
-  state('正在打开新建');
+  state(message);
+  return turn;
+}
+
+document.querySelector('[data-new]').addEventListener('click', async () => {
+  const turn = fresh('正在打开新建');
   try {
     const panel = await import('./views/curriculum.js');
-    if (turn !== requestId) return;
+    if (turn !== turnId) return;
     const catalog = await get('/api/catalog');
-    if (turn === requestId) view.replaceChildren(panel.registration(catalog, (id, data) =>
+    if (turn === turnId) view.replaceChildren(panel.registration(catalog, (id, data) =>
       submit(turn, { action: 'create', data, version: 0, id })));
   } catch (error) {
-    if (turn === requestId) state(error.message, true);
+    if (turn === turnId) state(error.message, true);
   }
 });
 document.querySelector('[data-supply]').addEventListener('click', async () => {
-  const turn = ++requestId;
-  current = undefined;
-  markSelection();
-  selection.replaceChildren();
-  state('正在读取生效供给');
+  const turn = fresh('正在读取生效供给');
   try {
     const panel = await import('./views/supply.js');
-    if (turn !== requestId) return;
-    const content = await panel.render({ get, active: () => turn === requestId });
-    if (turn === requestId) view.replaceChildren(content);
+    if (turn !== turnId) return;
+    const content = await panel.render({ get, active: () => turn === turnId });
+    if (turn === turnId) view.replaceChildren(content);
   } catch (error) {
-    if (turn === requestId) state(error.message, true);
+    if (turn === turnId) state(error.message, true);
   }
 });
 next.addEventListener('click', () => loadDirectory(page.next));
 first.addEventListener('click', () => loadDirectory());
+
+window.addEventListener('online', async () => {
+  if (!draftKeys().length) return;
+  try {
+    const api = await draftApi();
+    await api.mount(handlers());
+  } catch (error) {
+    directoryStatus.textContent = '网络已恢复，请刷新后同步草稿';
+  }
+});
 
 loadDirectory();
